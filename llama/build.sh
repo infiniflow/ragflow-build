@@ -7,6 +7,7 @@
 #
 # Usage:
 #   bash llama/build.sh --target linux-arm64
+#   bash llama/build.sh --target osx-arm64
 #   bash llama/build.sh --target linux-amd64
 #   bash llama/build.sh --target linux-amd64-cuda
 #
@@ -44,7 +45,7 @@ COMMON_LIBS=(
 usage() {
     cat >&2 <<'EOF'
 Usage: bash llama/build.sh --target <target>
-Targets: linux-arm64, linux-amd64, linux-amd64-cuda
+Targets: linux-arm64, osx-arm64, linux-amd64, linux-amd64-cuda
 EOF
     exit 2
 }
@@ -69,6 +70,8 @@ case "$target" in
         pkg="llama-gpu"; goos="linux"; goarch="amd64"; build_type="cublas" ;;
     linux-arm64)
         pkg="llama"; goos="linux"; goarch="arm64"; build_type="" ;;
+    osx-arm64)
+        pkg="llama"; goos="darwin"; goarch="arm64"; build_type="metal" ;;
     *) echo "unknown target: $target" >&2; usage ;;
 esac
 
@@ -89,6 +92,7 @@ git -C "$src/llama.cpp" checkout --detach "$LLAMA_CPP_COMMIT"
 
 # The llama-go Makefile reads BUILD_TYPE / BUILD_LINKAGE / CUDA_ARCHITECTURES.
 # CPU builds leave BUILD_TYPE empty (only libggml-cpu.a, no GPU backend).
+# Metal builds (Apple Silicon) produce libggml-metal.a + libggml-blas.a.
 # CUDA builds use the same arch as the upstream llama-go CI (sm_86).
 (
     cd "$src"
@@ -96,6 +100,16 @@ git -C "$src/llama.cpp" checkout --detach "$LLAMA_CPP_COMMIT"
     export BUILD_TYPE="$build_type"
     if [ "$build_type" = "cublas" ]; then
         export CUDA_ARCHITECTURES="86"
+    fi
+    if [ "$build_type" = "metal" ]; then
+        # The pinned llama.cpp builds Metal as a separate libggml-metal.a,
+        # while llama-go's Makefile still copies the old-layout object
+        # build/CMakeFiles/ggml.dir/ggml-metal.m.o into libbinding.a.
+        # Supply an empty object for that copy step; the real Metal symbols
+        # come from libggml-metal.a via cgo darwin LDFLAGS.
+        mkdir -p build/CMakeFiles/ggml.dir
+        printf '' > build/empty_metal_placeholder.c
+        cc -c build/empty_metal_placeholder.c -o build/CMakeFiles/ggml.dir/ggml-metal.m.o
     fi
     make libbinding.a
 )
@@ -110,10 +124,20 @@ done
 if [ "$build_type" = "cublas" ]; then
     [ -s "$src/libggml-cuda.a" ] || { echo "missing or empty $src/libggml-cuda.a" >&2; exit 1; }
     cp "$src/libggml-cuda.a" "$stage/lib/libggml-cuda.a"
+elif [ "$build_type" = "metal" ]; then
+    for lib in libggml-metal.a libggml-blas.a; do
+        [ -s "$src/$lib" ] || { echo "missing or empty $src/$lib" >&2; exit 1; }
+        cp "$src/$lib" "$stage/lib/$lib"
+    done
 fi
 
 archive="${pkg}-v${VERSION}-${goos}-${goarch}.tar.gz"
 tar -czf "$dist/$archive" -C "$stage" lib
-(cd "$dist" && sha256sum "$archive" > "${archive}.sha256")
+# macOS ships shasum -a 256 instead of GNU sha256sum; both print "<sha>  <name>".
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$dist" && sha256sum "$archive" > "${archive}.sha256")
+else
+    (cd "$dist" && shasum -a 256 "$archive" > "${archive}.sha256")
+fi
 echo "=== built $dist/$archive ==="
 cat "$dist/${archive}.sha256"
