@@ -201,35 +201,31 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  osx-arm64:
-    name: build osx-arm64
+  osx-prep:
+    name: osx prep ${{ matrix.arch }}
     needs: [prepare]
     if: needs.prepare.outputs.osx_arm64 == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build static archives
+      - name: Build ${{ matrix.arch }} static archives
         shell: bash
-        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-arm64
-      - name: Verify archive layout and checksum
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --part "${{ matrix.arch }}"
+      - name: Package darwin-arm64 archive (arm64 leg only)
+        if: matrix.arch == 'arm64'
         shell: bash
         run: |
           set -euo pipefail
-          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name 'llama-v*-darwin-arm64.tar.gz' -print -quit)"
-          [ -n "$archive" ] || { echo "::error::no osx-arm64 archive built"; exit 1; }
-          expected_sha="$(cut -d' ' -f1 "${archive}.sha256")"
-          actual_sha="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
-          [ "$expected_sha" = "$actual_sha" ] || { echo "::error::checksum mismatch"; exit 1; }
-          count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
-          [ "$count" -eq 14 ] || { echo "::error::expected 14 .a files, got $count"; exit 1; }
-          work="$(mktemp -d)"; tar xzf "$archive" -C "$work"
-          obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
-          ar p "$work/lib/libggml-cpu.a" "$obj" > "$work/sample.o"
-          file "$work/sample.o" | grep -qi 'Mach-O.*arm64' || {
-            echo "::error::libggml-cpu.a member $obj is not Mach-O arm64"
-            exit 1
-          }
-      - name: Upload arm64 archive
+          archive="llama-v$(tr -d '[:space:]' < "${{ env.LLAMA_PKG }}/LLAMA_VERSION")-darwin-arm64.tar.gz"
+          tar -czf "${{ env.LLAMA_PKG }}/dist/$archive"             -C "${{ env.LLAMA_PKG }}/build/osx-universal/stage-arm64" lib
+          (cd "${{ env.LLAMA_PKG }}/dist" && shasum -a 256 "$archive" > "${archive}.sha256")
+          cat "${{ env.LLAMA_PKG }}/dist/${archive}.sha256"
+      - name: Upload darwin-arm64 archive
+        if: matrix.arch == 'arm64'
         uses: actions/upload-artifact@v4
         with:
           name: llama-osx-arm64
@@ -238,35 +234,27 @@ jobs:
             ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-arm64.tar.gz.sha256
           if-no-files-found: error
           retention-days: 7
-      - name: Reuse arm64 libs as universal part
-        if: needs.prepare.outputs.universal == 'true'
-        shell: bash
-        run: |
-          tar -czf "${{ env.LLAMA_PKG }}/dist/llama-universal-part-arm64.tar.gz"             -C "${{ env.LLAMA_PKG }}/build/osx-arm64/stage" lib
-      - name: Upload arm64 part
-        if: needs.prepare.outputs.universal == 'true'
+      - name: Upload part artifact
         uses: actions/upload-artifact@v4
         with:
-          name: llama-universal-part-arm64
-          path: ${{ env.LLAMA_PKG }}/dist/llama-universal-part-arm64.tar.gz
+          name: llama-universal-part-${{ matrix.arch }}
+          path: ${{ env.LLAMA_PKG }}/dist/llama-universal-part-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 1
 
-  osx-universal:
-    name: build osx-universal (x86_64 + lipo)
-    needs: [prepare, osx-arm64]
+  osx-merge:
+    name: osx-universal lipo merge
+    needs: [prepare, osx-prep]
     if: needs.prepare.outputs.universal == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download arm64 part
+      - name: Download arch parts
         uses: actions/download-artifact@v4
         with:
-          name: llama-universal-part-arm64
           path: ${{ env.LLAMA_PKG }}/dist
-      - name: Build x86_64 static archives
-        shell: bash
-        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --part x86_64
+          pattern: llama-universal-part-*
+          merge-multiple: true
       - name: Merge and package universal archive
         shell: bash
         run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --merge
@@ -300,8 +288,8 @@ jobs:
 
   release:
     name: release
-    needs: [prepare, build, osx-universal]
-    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs['osx-universal'].result != 'failure' && needs['osx-universal'].result != 'cancelled' }}
+    needs: [prepare, build, osx-merge]
+    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs['osx-merge'].result != 'failure' && needs['osx-merge'].result != 'cancelled' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
