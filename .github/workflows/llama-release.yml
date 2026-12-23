@@ -317,6 +317,13 @@ jobs:
           mkdir -p parts
           mv dist/llama-universal-part-*.tar.gz parts/ 2>/dev/null || true
 
+      - name: Keep only requested macOS artifacts
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.targets == 'osx-universal' }}
+        run: |
+          # osx-arm64 is rebuilt as the arm64 half of universal; do not
+          # overwrite the already published darwin-arm64 asset in this run.
+          mv dist/llama-v*-darwin-arm64.tar.gz* parts/ 2>/dev/null || true
+
       - name: Fetch the published release state
         id: existing
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.targets != '' }}
