@@ -56,6 +56,7 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
       matrix: ${{ steps.version.outputs.matrix }}
       universal: ${{ steps.version.outputs.universal }}
+      osx_arm64: ${{ steps.version.outputs.osx_arm64 }}
     steps:
       - uses: actions/checkout@v4
       - id: version
@@ -94,13 +95,16 @@ jobs:
           fi
 
           universal="$(printf '%s' "$matrix" | jq -r 'if any(.include[]; .target == "osx-universal") then "true" else "false" end')"
-          # osx-universal is handled by universal-prep + universal-merge jobs.
-          build_matrix="$(printf '%s' "$matrix" | jq -c '{include: [.include[] | select(.target != "osx-universal")]}')"
+          osx_arm64="$(printf '%s' "$matrix" | jq -r 'if any(.include[]; .target == "osx-arm64" or .target == "osx-universal") then "true" else "false" end')"
+          # macOS jobs run sequentially to avoid hosted macOS arm64 capacity
+          # cancellations; linux targets use the matrix job below.
+          build_matrix="$(printf '%s' "$matrix" | jq -c '{include: [.include[] | select(.target | startswith("linux-"))]}')"
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "matrix=$build_matrix" >> "$GITHUB_OUTPUT"
           echo "universal=$universal" >> "$GITHUB_OUTPUT"
+          echo "osx_arm64=$osx_arm64" >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.target }}
@@ -197,41 +201,72 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  universal-prep:
-    name: osx-universal prep ${{ matrix.arch }}
+  osx-arm64:
+    name: build osx-arm64
     needs: [prepare]
-    if: needs.prepare.outputs.universal == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [arm64, x86_64]
+    if: needs.prepare.outputs.osx_arm64 == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build ${{ matrix.arch }} static archives
+      - name: Build static archives
         shell: bash
-        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --part "${{ matrix.arch }}"
-      - name: Upload part artifact
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-arm64
+      - name: Verify archive layout and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name 'llama-v*-darwin-arm64.tar.gz' -print -quit)"
+          [ -n "$archive" ] || { echo "::error::no osx-arm64 archive built"; exit 1; }
+          expected_sha="$(cut -d' ' -f1 "${archive}.sha256")"
+          actual_sha="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          [ "$expected_sha" = "$actual_sha" ] || { echo "::error::checksum mismatch"; exit 1; }
+          count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
+          [ "$count" -eq 14 ] || { echo "::error::expected 14 .a files, got $count"; exit 1; }
+          work="$(mktemp -d)"; tar xzf "$archive" -C "$work"
+          obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
+          ar p "$work/lib/libggml-cpu.a" "$obj" > "$work/sample.o"
+          file "$work/sample.o" | grep -qi 'Mach-O.*arm64' || {
+            echo "::error::libggml-cpu.a member $obj is not Mach-O arm64"
+            exit 1
+          }
+      - name: Upload arm64 archive
         uses: actions/upload-artifact@v4
         with:
-          name: llama-universal-part-${{ matrix.arch }}
-          path: ${{ env.LLAMA_PKG }}/dist/llama-universal-part-${{ matrix.arch }}.tar.gz
+          name: llama-osx-arm64
+          path: |
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-arm64.tar.gz
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Reuse arm64 libs as universal part
+        if: needs.prepare.outputs.universal == 'true'
+        shell: bash
+        run: |
+          tar -czf "${{ env.LLAMA_PKG }}/dist/llama-universal-part-arm64.tar.gz"             -C "${{ env.LLAMA_PKG }}/build/osx-arm64/stage" lib
+      - name: Upload arm64 part
+        if: needs.prepare.outputs.universal == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-universal-part-arm64
+          path: ${{ env.LLAMA_PKG }}/dist/llama-universal-part-arm64.tar.gz
           if-no-files-found: error
           retention-days: 1
 
-  universal-merge:
-    name: osx-universal lipo merge
-    needs: [prepare, universal-prep]
+  osx-universal:
+    name: build osx-universal (x86_64 + lipo)
+    needs: [prepare, osx-arm64]
     if: needs.prepare.outputs.universal == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download arch parts
+      - name: Download arm64 part
         uses: actions/download-artifact@v4
         with:
+          name: llama-universal-part-arm64
           path: ${{ env.LLAMA_PKG }}/dist
-          pattern: llama-universal-part-*
-          merge-multiple: true
+      - name: Build x86_64 static archives
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --part x86_64
       - name: Merge and package universal archive
         shell: bash
         run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --merge
@@ -265,8 +300,8 @@ jobs:
 
   release:
     name: release
-    needs: [prepare, build, universal-merge]
-    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.universal-merge.result == 'success' || needs.universal-merge.result == 'skipped') }}
+    needs: [prepare, build, osx-universal]
+    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs['osx-universal'].result == 'success' || needs['osx-universal'].result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
