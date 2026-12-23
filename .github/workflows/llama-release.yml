@@ -1,0 +1,249 @@
+name: llama release
+
+# Build scripts live in llama/ (one directory per vendored dependency).
+# GitHub only loads workflows from .github/workflows, hence this file lives
+# here while everything it executes lives under llama/.
+#
+# Publishes the static archives for the in-process generation-based table
+# recognition engine (llama-go / llama.cpp), mirroring onnxruntime-release.yml.
+# Partial builds append to an existing release without replacing the archives
+# already published there.
+
+on:
+  pull_request:
+    paths:
+      - 'llama/**'
+      - '.github/workflows/llama-release.yml'
+  push:
+    tags:
+      - 'llama-v*'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Comma-separated targets to build (default: linux-arm64). Appends to the existing release instead of replacing it.'
+        required: false
+        default: 'linux-arm64'
+      dry_run:
+        description: 'Build only, do not publish a release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_PKG: llama
+  # target -> runner, the single source of truth for the build matrix.
+  # Add future targets here together with their case in llama/build.sh:
+  #   {"target": "linux-amd64",      "os": "ubuntu-22.04"}
+  #   {"target": "linux-amd64-cuda", "os": "ubuntu-22.04"} (needs CUDA toolkit)
+  #   {"target": "osx-arm64",        "os": "macos-latest"}
+  PR_TARGETS: linux-arm64
+  TARGET_MATRIX: |
+    [
+      {"target": "linux-arm64", "os": "ubuntu-24.04-arm"}
+    ]
+
+jobs:
+  prepare:
+    name: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+      tag: ${{ steps.version.outputs.tag }}
+      matrix: ${{ steps.version.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Resolve llama version and matrix
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TARGETS: ${{ env.PR_TARGETS }}
+          TARGET_MATRIX: ${{ env.TARGET_MATRIX }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < "${{ env.LLAMA_PKG }}/LLAMA_VERSION")"
+          tag="llama-v${version}"
+          case "$REF_NAME" in
+            llama-v*) tag="$REF_NAME" ;;
+          esac
+
+          want="$INPUT_TARGETS"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -z "$want" ]; then
+            want="$PR_TARGETS"
+            echo "pull request: building $want only"
+          fi
+
+          matrix="$(printf '%s' "$TARGET_MATRIX" | jq -c --arg targets "$want" '
+            ($targets | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $w
+            | (if ($w | length) == 0 then . else map(select(.target as $t | $w | index($t))) end)
+            | {include: .}')"
+          unknown="$(printf '%s' "$TARGET_MATRIX" | jq -r --arg targets "$want" '
+            ($targets | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $w
+            | [.[].target] as $known
+            | $w | map(select(. as $x | $known | index($x) | not)) | join(", ")')"
+          if [ -n "$unknown" ]; then
+            echo "::error::unknown target(s): $unknown; known targets: $(printf '%s' "$TARGET_MATRIX" | jq -r '.[].target' | tr '\n' ' ')"
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build static archives
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target "${{ matrix.target }}"
+
+      - name: Verify archive layout and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          [ -n "$archive" ] || { echo "::error::no archive built"; exit 1; }
+          (cd "${{ env.LLAMA_PKG }}/dist" && sha256sum -c "$(basename "$archive").sha256")
+          count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
+          if [ "$count" -ne 12 ]; then
+            echo "::error::expected 12 .a files under lib/, got $count"
+            tar tzf "$archive"
+            exit 1
+          fi
+          if [[ "${{ matrix.target }}" == *cuda* ]]; then
+            echo "::error::CUDA target must include libggml-cuda.a (13 archives); target matrix currently builds CPU only"
+            exit 1
+          fi
+          echo "OK: $archive contains $count CPU static archives"
+
+      - name: Verify architecture (linux-arm64)
+        if: matrix.target == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"
+          tar xzf "$archive" -C "$work"
+          # `file` on a .a reports only "current ar archive"; inspect a member
+          # object to verify the actual instruction set.
+          obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
+          [ -n "$obj" ] || { echo "::error::no object members in libggml-cpu.a"; exit 1; }
+          ar p "$work/lib/libggml-cpu.a" "$obj" > "$work/sample.o"
+          file "$work/sample.o"
+          file "$work/sample.o" | grep -qi 'aarch64\|ARM aarch64' || {
+            echo "::error::libggml-cpu.a member $obj is not aarch64"
+            exit 1
+          }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-${{ matrix.target }}
+          path: |
+            ${{ env.LLAMA_PKG }}/dist/*.tar.gz
+            ${{ env.LLAMA_PKG }}/dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release
+    needs: [prepare, build]
+    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Fetch the published release state
+        id: existing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.targets != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p existing
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern 'checksums.txt' --dir existing || true
+            echo "append=true" >> "$GITHUB_OUTPUT"
+            echo "appending to the existing release $TAG"
+          else
+            echo "append=false" >> "$GITHUB_OUTPUT"
+            echo "no release for $TAG yet; publishing a new one"
+          fi
+
+      - name: Build release notes and checksums
+        run: |
+          set -euo pipefail
+          version="${{ needs.prepare.outputs.version }}"
+          platform_of() {
+            case "$1" in
+              linux-arm64)      echo "Linux / arm64 (CPU)" ;;
+              linux-amd64)      echo "Linux / x86_64 (CPU)" ;;
+              linux-amd64-cuda) echo "Linux / x86_64 (CUDA)" ;;
+              osx-arm64)        echo "macOS / arm64 (Metal)" ;;
+              *)                echo "$1" ;;
+            esac
+          }
+
+          {
+            echo "Static archives for the in-process generation-based table recognition engine (llama.cpp)."
+            echo
+            echo "## Newly built archives"
+            echo
+            echo "| Artifact | Platform | Size | SHA-256 |"
+            echo "| --- | --- | --- | --- |"
+          } > notes.md
+          for archive in dist/*.tar.gz; do
+            [ -e "$archive" ] || continue
+            name="$(basename "$archive")"
+            target="${name#*-v${version}-}"
+            target="${target%.tar.gz}"
+            size="$(du -h "$archive" | cut -f1)"
+            sha="n/a"
+            [ -f "${archive}.sha256" ] && sha="$(cut -d' ' -f1 "${archive}.sha256")"
+            echo "| \`${name}\` | $(platform_of "$target") | ${size} | \`${sha}\` |" >> notes.md
+          done
+          cat dist/*.sha256 > dist/checksums.txt
+          if [ -f existing/checksums.txt ]; then
+            awk 'FNR==NR { if (NF) seen[$NF]=1; print; next }
+                 { if (NF && !($NF in seen)) print }' \
+              dist/checksums.txt existing/checksums.txt > dist/checksums.merged
+            mv dist/checksums.merged dist/checksums.txt
+          fi
+          echo
+          echo "Verify a download with \`sha256sum -c checksums.txt\`."
+          cat notes.md
+          cat dist/checksums.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: llama ${{ needs.prepare.outputs.version }}
+          # Never demote an already published release back to a draft when a
+          # partial build appends to it.
+          draft: ${{ steps.existing.outputs.append != 'true' && github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          append_body: ${{ steps.existing.outputs.append == 'true' }}
+          prerelease: false
+          body_path: notes.md
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/checksums.txt
