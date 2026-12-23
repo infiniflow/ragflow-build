@@ -111,18 +111,22 @@ build_one() {
         export BUILD_LINKAGE=static
         export BUILD_TYPE="$build_type"
         if [ -n "$arch" ]; then
-            local cc_bin cxx_bin bindir
-            cc_bin="$(xcrun -f clang)"
-            cxx_bin="$(xcrun -f clang++)"
+            local cc_bin cxx_bin sdk bindir
+            # Use the Xcode CLT compilers (/usr/bin/clang*) with an explicit
+            # SDK root: xcrun -f clang++ resolves to the full Xcode toolchain,
+            # which does not find stdio.h when invoked directly by the Makefile.
+            cc_bin="/usr/bin/clang"
+            cxx_bin="/usr/bin/clang++"
+            sdk="$(xcrun --show-sdk-path)"
             bindir="$src/bin-$arch"
             mkdir -p "$bindir"
             cat > "$bindir/cc" <<EOF
 #!/bin/sh
-exec "$cc_bin" -arch $arch "\$@"
+exec "$cc_bin" -arch $arch -isysroot "$sdk" "\$@"
 EOF
             cat > "$bindir/cxx" <<EOF
 #!/bin/sh
-exec "$cxx_bin" -arch $arch "\$@"
+exec "$cxx_bin" -arch $arch -isysroot "$sdk" "\$@"
 EOF
             chmod +x "$bindir/cc" "$bindir/cxx"
             export CC="$bindir/cc" CXX="$bindir/cxx"
