@@ -55,6 +55,7 @@ jobs:
       version: ${{ steps.version.outputs.value }}
       tag: ${{ steps.version.outputs.tag }}
       matrix: ${{ steps.version.outputs.matrix }}
+      universal: ${{ steps.version.outputs.universal }}
     steps:
       - uses: actions/checkout@v4
       - id: version
@@ -92,14 +93,18 @@ jobs:
             exit 1
           fi
 
+          universal="$(printf '%s' "$matrix" | jq -r 'if any(.include[]; .target == "osx-universal") then "true" else "false" end')"
+          # osx-universal is handled by universal-prep + universal-merge jobs.
+          build_matrix="$(printf '%s' "$matrix" | jq -c '{include: [.include[] | select(.target != "osx-universal")]}')"
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "matrix=$build_matrix" >> "$GITHUB_OUTPUT"
+          echo "universal=$universal" >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.target }}
     needs: [prepare]
-    if: matrix.target != 'osx-universal'
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
@@ -195,7 +200,7 @@ jobs:
   universal-prep:
     name: osx-universal prep ${{ matrix.arch }}
     needs: [prepare]
-    if: contains(needs.prepare.outputs.matrix, '"osx-universal"')
+    if: needs.prepare.outputs.universal == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +222,7 @@ jobs:
   universal-merge:
     name: osx-universal lipo merge
     needs: [prepare, universal-prep]
-    if: contains(needs.prepare.outputs.matrix, '"osx-universal"')
+    if: needs.prepare.outputs.universal == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
