@@ -44,6 +44,8 @@ env:
       {"target": "osx-arm64",     "os": "macos-latest"},
       {"target": "osx-universal", "os": "macos-latest"}
     ]
+  # osx-universal is assembled from two short single-arch jobs plus a fast lipo
+  # merge job, so no macOS runner job exceeds the 15-minute execution cap.
 
 jobs:
   prepare:
@@ -97,6 +99,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: [prepare]
+    if: matrix.target != 'osx-universal'
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
@@ -189,10 +192,76 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  universal-prep:
+    name: osx-universal prep ${{ matrix.arch }}
+    needs: [prepare]
+    if: contains(needs.prepare.outputs.matrix, '"osx-universal"')
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ${{ matrix.arch }} static archives
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --part "${{ matrix.arch }}"
+      - name: Upload part artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-universal-part-${{ matrix.arch }}
+          path: ${{ env.LLAMA_PKG }}/dist/llama-universal-part-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  universal-merge:
+    name: osx-universal lipo merge
+    needs: [prepare, universal-prep]
+    if: contains(needs.prepare.outputs.matrix, '"osx-universal"')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download arch parts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ env.LLAMA_PKG }}/dist
+          pattern: llama-universal-part-*
+          merge-multiple: true
+      - name: Merge and package universal archive
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --merge
+      - name: Verify universal archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name 'llama-v*-darwin-amd64.tar.gz' -print -quit)"
+          [ -n "$archive" ] || { echo "::error::no universal archive built"; exit 1; }
+          expected_sha="$(cut -d' ' -f1 "${archive}.sha256")"
+          actual_sha="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          [ "$expected_sha" = "$actual_sha" ] || { echo "::error::checksum mismatch"; exit 1; }
+          count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
+          [ "$count" -eq 14 ] || { echo "::error::expected 14 .a files, got $count"; exit 1; }
+          tar tzf "$archive" | grep -qx 'lib/libggml-metal.a'
+          work="$(mktemp -d)"; tar xzf "$archive" -C "$work"
+          archs="$(lipo -archs "$work/lib/libggml-cpu.a")"
+          echo "libggml-cpu.a archs: $archs"
+          echo "$archs" | grep -qw 'arm64' && echo "$archs" | grep -qw 'x86_64' || {
+            echo "::error::not universal"; exit 1;
+          }
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-osx-universal
+          path: |
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-amd64.tar.gz
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-amd64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: release
-    needs: [prepare, build]
-    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) }}
+    needs: [prepare, build, universal-merge]
+    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.universal-merge.result == 'success' || needs.universal-merge.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -202,6 +271,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Remove intermediate part artifacts
+        run: |
+          mkdir -p parts
+          mv dist/llama-universal-part-*.tar.gz parts/ 2>/dev/null || true
 
       - name: Fetch the published release state
         id: existing

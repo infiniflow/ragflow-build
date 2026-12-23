@@ -45,19 +45,28 @@ COMMON_LIBS=(
 
 usage() {
     cat >&2 <<'EOF'
-Usage: bash llama/build.sh --target <target>
+Usage: bash llama/build.sh --target <target> [--part arm64|x86_64 | --merge]
 Targets: linux-arm64, osx-arm64, osx-universal, linux-amd64, linux-amd64-cuda
 EOF
     exit 2
 }
 
-target=""
+target=""; part=""; merge=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --target)
             [ "$#" -ge 2 ] || usage
             target="$2"
             shift 2
+            ;;
+        --part)
+            [ "$#" -ge 2 ] || usage
+            part="$2"
+            shift 2
+            ;;
+        --merge)
+            merge=1
+            shift
             ;;
         *) usage ;;
     esac
@@ -171,8 +180,30 @@ mkdir -p "$stage/lib"
 
 if [ "$universal" -eq 1 ]; then
     command -v lipo >/dev/null 2>&1 || { echo "lipo is required for osx-universal" >&2; exit 1; }
-    build_one "$work/arm64" "arm64" "$work/stage-arm64"
-    build_one "$work/x86_64" "x86_64" "$work/stage-x86_64"
+    if [ -n "$part" ]; then
+        # Split single-arch prep jobs stay under the macOS runner time limit.
+        case "$part" in
+            arm64|x86_64) ;;
+            *) echo "invalid --part: $part" >&2; usage ;;
+        esac
+        build_one "$work/$part" "$part" "$work/stage-$part"
+        part_archive="llama-universal-part-${part}.tar.gz"
+        tar -czf "$dist/$part_archive" -C "$work/stage-$part" lib
+        echo "=== built $dist/$part_archive ==="
+        exit 0
+    fi
+    if [ "$merge" -eq 1 ]; then
+        for arch in arm64 x86_64; do
+            part_archive="$dist/llama-universal-part-${arch}.tar.gz"
+            [ -s "$part_archive" ] || { echo "missing $part_archive" >&2; exit 1; }
+            rm -rf "$work/stage-$arch"
+            mkdir -p "$work/stage-$arch"
+            tar xzf "$part_archive" -C "$work/stage-$arch"
+        done
+    else
+        build_one "$work/arm64" "arm64" "$work/stage-arm64"
+        build_one "$work/x86_64" "x86_64" "$work/stage-x86_64"
+    fi
     for lib in "${COMMON_LIBS[@]}" libggml-metal.a libggml-blas.a; do
         [ -s "$work/stage-arm64/lib/$lib" ] && [ -s "$work/stage-x86_64/lib/$lib" ] || {
             echo "missing $lib in one of the arch stages" >&2; exit 1;
