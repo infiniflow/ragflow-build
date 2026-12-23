@@ -37,11 +37,11 @@ env:
   # Add future targets here together with their case in llama/build.sh:
   #   {"target": "linux-amd64",      "os": "ubuntu-22.04"}
   #   {"target": "linux-amd64-cuda", "os": "ubuntu-22.04"} (needs CUDA toolkit)
-  #   {"target": "osx-arm64",        "os": "macos-latest"}
-  PR_TARGETS: linux-arm64
+  PR_TARGETS: linux-arm64,osx-arm64
   TARGET_MATRIX: |
     [
-      {"target": "linux-arm64", "os": "ubuntu-24.04-arm"}
+      {"target": "linux-arm64", "os": "ubuntu-24.04-arm"},
+      {"target": "osx-arm64",   "os": "macos-latest"}
     ]
 
 jobs:
@@ -113,21 +113,38 @@ jobs:
           set -euo pipefail
           archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"
           [ -n "$archive" ] || { echo "::error::no archive built"; exit 1; }
-          (cd "${{ env.LLAMA_PKG }}/dist" && sha256sum -c "$(basename "$archive").sha256")
+          sha_file="${archive}.sha256"
+          expected_sha="$(cut -d' ' -f1 "$sha_file")"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual_sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+          else
+            actual_sha="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          fi
+          [ "$expected_sha" = "$actual_sha" ] || {
+            echo "::error::checksum mismatch: expected $expected_sha, got $actual_sha"
+            exit 1
+          }
+          target="${{ matrix.target }}"
+          expected=12
+          backend=""
+          case "$target" in
+            *-cuda) expected=13; backend=libggml-cuda.a ;;
+            osx-*)  expected=14; backend=libggml-metal.a ;;
+          esac
           count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
-          if [ "$count" -ne 12 ]; then
-            echo "::error::expected 12 .a files under lib/, got $count"
+          if [ "$count" -ne "$expected" ]; then
+            echo "::error::expected $expected .a files under lib/, got $count"
             tar tzf "$archive"
             exit 1
           fi
-          if [[ "${{ matrix.target }}" == *cuda* ]]; then
-            echo "::error::CUDA target must include libggml-cuda.a (13 archives); target matrix currently builds CPU only"
+          if [ -n "$backend" ] && ! tar tzf "$archive" | grep -qx "lib/$backend"; then
+            echo "::error::missing backend archive lib/$backend"
             exit 1
           fi
-          echo "OK: $archive contains $count CPU static archives"
+          echo "OK: $archive contains $count static archives"
 
-      - name: Verify architecture (linux-arm64)
-        if: matrix.target == 'linux-arm64'
+      - name: Verify architecture (arm64)
+        if: matrix.target == 'linux-arm64' || matrix.target == 'osx-arm64'
         shell: bash
         run: |
           set -euo pipefail
@@ -140,10 +157,17 @@ jobs:
           [ -n "$obj" ] || { echo "::error::no object members in libggml-cpu.a"; exit 1; }
           ar p "$work/lib/libggml-cpu.a" "$obj" > "$work/sample.o"
           file "$work/sample.o"
-          file "$work/sample.o" | grep -qi 'aarch64\|ARM aarch64' || {
-            echo "::error::libggml-cpu.a member $obj is not aarch64"
-            exit 1
-          }
+          if [ "${{ matrix.target }}" = "osx-arm64" ]; then
+            file "$work/sample.o" | grep -qi 'Mach-O.*arm64' || {
+              echo "::error::libggml-cpu.a member $obj is not Mach-O arm64"
+              exit 1
+            }
+          else
+            file "$work/sample.o" | grep -qi 'aarch64\|ARM aarch64' || {
+              echo "::error::libggml-cpu.a member $obj is not aarch64"
+              exit 1
+            }
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
