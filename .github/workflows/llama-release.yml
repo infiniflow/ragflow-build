@@ -37,11 +37,12 @@ env:
   # Add future targets here together with their case in llama/build.sh:
   #   {"target": "linux-amd64",      "os": "ubuntu-22.04"}
   #   {"target": "linux-amd64-cuda", "os": "ubuntu-22.04"} (needs CUDA toolkit)
-  PR_TARGETS: linux-arm64,osx-arm64
+  PR_TARGETS: linux-arm64,osx-arm64,osx-universal
   TARGET_MATRIX: |
     [
-      {"target": "linux-arm64", "os": "ubuntu-24.04-arm"},
-      {"target": "osx-arm64",   "os": "macos-latest"}
+      {"target": "linux-arm64",   "os": "ubuntu-24.04-arm"},
+      {"target": "osx-arm64",     "os": "macos-latest"},
+      {"target": "osx-universal", "os": "macos-latest"}
     ]
 
 jobs:
@@ -144,13 +145,22 @@ jobs:
           echo "OK: $archive contains $count static archives"
 
       - name: Verify architecture (arm64)
-        if: matrix.target == 'linux-arm64' || matrix.target == 'osx-arm64'
+        if: matrix.target == 'linux-arm64' || matrix.target == 'osx-arm64' || matrix.target == 'osx-universal'
         shell: bash
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
           archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"
           tar xzf "$archive" -C "$work"
+          if [ "${{ matrix.target }}" = "osx-universal" ]; then
+            archs="$(lipo -archs "$work/lib/libggml-cpu.a")"
+            echo "libggml-cpu.a archs: $archs"
+            echo "$archs" | grep -qw 'arm64' && echo "$archs" | grep -qw 'x86_64' || {
+              echo "::error::libggml-cpu.a is not universal (arm64 + x86_64)"
+              exit 1
+            }
+            exit 0
+          fi
           # `file` on a .a reports only "current ar archive"; inspect a member
           # object to verify the actual instruction set.
           obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
@@ -222,6 +232,7 @@ jobs:
               linux-amd64)      echo "Linux / x86_64 (CPU)" ;;
               linux-amd64-cuda) echo "Linux / x86_64 (CUDA)" ;;
               osx-arm64)        echo "macOS / arm64 (Metal)" ;;
+              darwin-amd64)     echo "macOS / universal (arm64 + x86_64, Metal)" ;;
               *)                echo "$1" ;;
             esac
           }

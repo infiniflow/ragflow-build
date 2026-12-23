@@ -8,6 +8,7 @@
 # Usage:
 #   bash llama/build.sh --target linux-arm64
 #   bash llama/build.sh --target osx-arm64
+#   bash llama/build.sh --target osx-universal   (arm64 + x86_64 lipo universal)
 #   bash llama/build.sh --target linux-amd64
 #   bash llama/build.sh --target linux-amd64-cuda
 #
@@ -45,7 +46,7 @@ COMMON_LIBS=(
 usage() {
     cat >&2 <<'EOF'
 Usage: bash llama/build.sh --target <target>
-Targets: linux-arm64, osx-arm64, linux-amd64, linux-amd64-cuda
+Targets: linux-arm64, osx-arm64, osx-universal, linux-amd64, linux-amd64-cuda
 EOF
     exit 2
 }
@@ -63,6 +64,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$target" ] || usage
 
+universal=0
 case "$target" in
     linux-amd64)
         pkg="llama"; goos="linux"; goarch="amd64"; build_type="" ;;
@@ -72,6 +74,10 @@ case "$target" in
         pkg="llama"; goos="linux"; goarch="arm64"; build_type="" ;;
     osx-arm64)
         pkg="llama"; goos="darwin"; goarch="arm64"; build_type="metal" ;;
+    osx-universal)
+        # Intel Macs use the universal archive (same convention as ORT):
+        # the asset name matches ee_asset_name(darwin, amd64), contents are lipo universal.
+        pkg="llama"; goos="darwin"; goarch="amd64"; build_type="metal"; universal=1 ;;
     *) echo "unknown target: $target" >&2; usage ;;
 esac
 
@@ -80,55 +86,101 @@ dist="$REPO_ROOT/llama/dist"
 mkdir -p "$dist"
 
 echo "=== llama $VERSION ($pkg) target=$target ==="
-if [ ! -d "$work/llama-go/.git" ]; then
-    mkdir -p "$work"
-    git clone "$LLAMA_GO_REPO" "$work/llama-go"
-fi
-src="$work/llama-go"
-git -C "$src" fetch --tags origin
-git -C "$src" checkout --detach "$LLAMA_GO_COMMIT"
-git -C "$src" submodule update --init --recursive
-git -C "$src/llama.cpp" checkout --detach "$LLAMA_CPP_COMMIT"
 
-# The llama-go Makefile reads BUILD_TYPE / BUILD_LINKAGE / CUDA_ARCHITECTURES.
-# CPU builds leave BUILD_TYPE empty (only libggml-cpu.a, no GPU backend).
-# Metal builds (Apple Silicon) produce libggml-metal.a + libggml-blas.a.
-# CUDA builds use the same arch as the upstream llama-go CI (sm_86).
-(
-    cd "$src"
-    export BUILD_LINKAGE=static
-    export BUILD_TYPE="$build_type"
+# Build one arch in its own source tree and stage all required .a files.
+build_one() {
+    local src="$1" arch="$2" out="$3"
+    rm -rf "$out"
+    mkdir -p "$out/lib"
+
+    if [ ! -d "$src/llama-go/.git" ]; then
+        mkdir -p "$src"
+        git clone "$LLAMA_GO_REPO" "$src/llama-go"
+    fi
+    local llama_go="$src/llama-go"
+    git -C "$llama_go" fetch --tags origin
+    git -C "$llama_go" checkout --detach "$LLAMA_GO_COMMIT"
+    git -C "$llama_go" submodule update --init --recursive
+    git -C "$llama_go/llama.cpp" checkout --detach "$LLAMA_CPP_COMMIT"
+
+    # The llama-go Makefile reads BUILD_TYPE / BUILD_LINKAGE / CUDA_ARCHITECTURES
+    # and appends to CMAKE_ARGS from the environment. For a non-native arch,
+    # CC/CXX wrappers inject -arch because the Makefile overrides CFLAGS/CXXFLAGS.
+    (
+        cd "$llama_go"
+        export BUILD_LINKAGE=static
+        export BUILD_TYPE="$build_type"
+        if [ -n "$arch" ]; then
+            local cc_bin cxx_bin bindir
+            cc_bin="$(xcrun -f clang)"
+            cxx_bin="$(xcrun -f clang++)"
+            bindir="$src/bin-$arch"
+            mkdir -p "$bindir"
+            cat > "$bindir/cc" <<EOF
+#!/bin/sh
+exec "$cc_bin" -arch $arch "\$@"
+EOF
+            cat > "$bindir/cxx" <<EOF
+#!/bin/sh
+exec "$cxx_bin" -arch $arch "\$@"
+EOF
+            chmod +x "$bindir/cc" "$bindir/cxx"
+            export CC="$bindir/cc" CXX="$bindir/cxx"
+            export CMAKE_ARGS="-DCMAKE_OSX_ARCHITECTURES=$arch"
+        fi
+        if [ "$build_type" = "cublas" ]; then
+            export CUDA_ARCHITECTURES="86"
+        fi
+        if [ "$build_type" = "metal" ]; then
+            # The pinned llama.cpp builds Metal as a separate libggml-metal.a,
+            # while llama-go's Makefile still copies the old-layout object
+            # build/CMakeFiles/ggml.dir/ggml-metal.m.o into libbinding.a.
+            # Supply an empty object for that copy step; the real Metal symbols
+            # come from libggml-metal.a via cgo darwin LDFLAGS.
+            mkdir -p build/CMakeFiles/ggml.dir
+            printf '' > build/empty_metal_placeholder.c
+            "${CC:-cc}" -c build/empty_metal_placeholder.c \
+                -o build/CMakeFiles/ggml.dir/ggml-metal.m.o
+        fi
+        make libbinding.a
+    )
+
+    local lib
+    for lib in "${COMMON_LIBS[@]}"; do
+        [ -s "$llama_go/$lib" ] || { echo "missing or empty $llama_go/$lib" >&2; exit 1; }
+        cp "$llama_go/$lib" "$out/lib/$lib"
+    done
     if [ "$build_type" = "cublas" ]; then
-        export CUDA_ARCHITECTURES="86"
+        [ -s "$llama_go/libggml-cuda.a" ] || { echo "missing or empty $llama_go/libggml-cuda.a" >&2; exit 1; }
+        cp "$llama_go/libggml-cuda.a" "$out/lib/libggml-cuda.a"
+    elif [ "$build_type" = "metal" ]; then
+        for lib in libggml-metal.a libggml-blas.a; do
+            [ -s "$llama_go/$lib" ] || { echo "missing or empty $llama_go/$lib" >&2; exit 1; }
+            cp "$llama_go/$lib" "$out/lib/$lib"
+        done
     fi
-    if [ "$build_type" = "metal" ]; then
-        # The pinned llama.cpp builds Metal as a separate libggml-metal.a,
-        # while llama-go's Makefile still copies the old-layout object
-        # build/CMakeFiles/ggml.dir/ggml-metal.m.o into libbinding.a.
-        # Supply an empty object for that copy step; the real Metal symbols
-        # come from libggml-metal.a via cgo darwin LDFLAGS.
-        mkdir -p build/CMakeFiles/ggml.dir
-        printf '' > build/empty_metal_placeholder.c
-        cc -c build/empty_metal_placeholder.c -o build/CMakeFiles/ggml.dir/ggml-metal.m.o
-    fi
-    make libbinding.a
-)
+}
 
 stage="$work/stage"
 rm -rf "$stage"
 mkdir -p "$stage/lib"
-for lib in "${COMMON_LIBS[@]}"; do
-    [ -s "$src/$lib" ] || { echo "missing or empty $src/$lib" >&2; exit 1; }
-    cp "$src/$lib" "$stage/lib/$lib"
-done
-if [ "$build_type" = "cublas" ]; then
-    [ -s "$src/libggml-cuda.a" ] || { echo "missing or empty $src/libggml-cuda.a" >&2; exit 1; }
-    cp "$src/libggml-cuda.a" "$stage/lib/libggml-cuda.a"
-elif [ "$build_type" = "metal" ]; then
-    for lib in libggml-metal.a libggml-blas.a; do
-        [ -s "$src/$lib" ] || { echo "missing or empty $src/$lib" >&2; exit 1; }
-        cp "$src/$lib" "$stage/lib/$lib"
+
+if [ "$universal" -eq 1 ]; then
+    command -v lipo >/dev/null 2>&1 || { echo "lipo is required for osx-universal" >&2; exit 1; }
+    build_one "$work/arm64" "arm64" "$work/stage-arm64"
+    build_one "$work/x86_64" "x86_64" "$work/stage-x86_64"
+    for lib in "${COMMON_LIBS[@]}" libggml-metal.a libggml-blas.a; do
+        [ -s "$work/stage-arm64/lib/$lib" ] && [ -s "$work/stage-x86_64/lib/$lib" ] || {
+            echo "missing $lib in one of the arch stages" >&2; exit 1;
+        }
+        lipo -create "$work/stage-arm64/lib/$lib" "$work/stage-x86_64/lib/$lib" \
+            -output "$stage/lib/$lib"
+        lipo -archs "$stage/lib/$lib" | grep -q 'arm64' && lipo -archs "$stage/lib/$lib" | grep -q 'x86_64' || {
+            echo "$lib is not universal: $(lipo -archs "$stage/lib/$lib")" >&2; exit 1;
+        }
     done
+else
+    build_one "$work" "" "$stage"
 fi
 
 archive="${pkg}-v${VERSION}-${goos}-${goarch}.tar.gz"
