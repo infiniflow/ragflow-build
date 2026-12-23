@@ -301,7 +301,7 @@ jobs:
   release:
     name: release
     needs: [prepare, build, osx-universal]
-    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs['osx-universal'].result == 'success' || needs['osx-universal'].result == 'skipped') }}
+    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && needs.build.result != 'failure' && needs.build.result != 'cancelled' && needs['osx-universal'].result != 'failure' && needs['osx-universal'].result != 'cancelled' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
