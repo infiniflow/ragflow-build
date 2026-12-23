@@ -37,12 +37,15 @@ env:
   # Add future targets here together with their case in llama/build.sh:
   #   {"target": "linux-amd64",      "os": "ubuntu-22.04"}
   #   {"target": "linux-amd64-cuda", "os": "ubuntu-22.04"} (needs CUDA toolkit)
-  PR_TARGETS: linux-arm64,osx-arm64
+  PR_TARGETS: linux-arm64,osx-arm64,osx-universal
   TARGET_MATRIX: |
     [
-      {"target": "linux-arm64", "os": "ubuntu-24.04-arm"},
-      {"target": "osx-arm64",   "os": "macos-latest"}
+      {"target": "linux-arm64",   "os": "ubuntu-24.04-arm"},
+      {"target": "osx-arm64",     "os": "macos-latest"},
+      {"target": "osx-universal", "os": "macos-latest"}
     ]
+  # osx-universal is assembled from two short single-arch jobs plus a fast lipo
+  # merge job, so no macOS runner job exceeds the 15-minute execution cap.
 
 jobs:
   prepare:
@@ -52,6 +55,8 @@ jobs:
       version: ${{ steps.version.outputs.value }}
       tag: ${{ steps.version.outputs.tag }}
       matrix: ${{ steps.version.outputs.matrix }}
+      universal: ${{ steps.version.outputs.universal }}
+      osx_arm64: ${{ steps.version.outputs.osx_arm64 }}
     steps:
       - uses: actions/checkout@v4
       - id: version
@@ -89,9 +94,17 @@ jobs:
             exit 1
           fi
 
+          universal="$(printf '%s' "$matrix" | jq -r 'if any(.include[]; .target == "osx-universal") then "true" else "false" end')"
+          osx_arm64="$(printf '%s' "$matrix" | jq -r 'if any(.include[]; .target == "osx-arm64" or .target == "osx-universal") then "true" else "false" end')"
+          # macOS jobs run sequentially to avoid hosted macOS arm64 capacity
+          # cancellations; linux targets use the matrix job below.
+          build_matrix="$(printf '%s' "$matrix" | jq -c '{include: [.include[] | select(.target | startswith("linux-"))]}')"
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "matrix=$build_matrix" >> "$GITHUB_OUTPUT"
+          echo "universal=$universal" >> "$GITHUB_OUTPUT"
+          echo "osx_arm64=$osx_arm64" >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.target }}
@@ -144,13 +157,22 @@ jobs:
           echo "OK: $archive contains $count static archives"
 
       - name: Verify architecture (arm64)
-        if: matrix.target == 'linux-arm64' || matrix.target == 'osx-arm64'
+        if: matrix.target == 'linux-arm64' || matrix.target == 'osx-arm64' || matrix.target == 'osx-universal'
         shell: bash
         run: |
           set -euo pipefail
           work="$(mktemp -d)"
           archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"
           tar xzf "$archive" -C "$work"
+          if [ "${{ matrix.target }}" = "osx-universal" ]; then
+            archs="$(lipo -archs "$work/lib/libggml-cpu.a")"
+            echo "libggml-cpu.a archs: $archs"
+            echo "$archs" | grep -qw 'arm64' && echo "$archs" | grep -qw 'x86_64' || {
+              echo "::error::libggml-cpu.a is not universal (arm64 + x86_64)"
+              exit 1
+            }
+            exit 0
+          fi
           # `file` on a .a reports only "current ar archive"; inspect a member
           # object to verify the actual instruction set.
           obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
@@ -179,10 +201,107 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  osx-arm64:
+    name: build osx-arm64
+    needs: [prepare]
+    if: needs.prepare.outputs.osx_arm64 == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build static archives
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-arm64
+      - name: Verify archive layout and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name 'llama-v*-darwin-arm64.tar.gz' -print -quit)"
+          [ -n "$archive" ] || { echo "::error::no osx-arm64 archive built"; exit 1; }
+          expected_sha="$(cut -d' ' -f1 "${archive}.sha256")"
+          actual_sha="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          [ "$expected_sha" = "$actual_sha" ] || { echo "::error::checksum mismatch"; exit 1; }
+          count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
+          [ "$count" -eq 14 ] || { echo "::error::expected 14 .a files, got $count"; exit 1; }
+          work="$(mktemp -d)"; tar xzf "$archive" -C "$work"
+          obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
+          ar p "$work/lib/libggml-cpu.a" "$obj" > "$work/sample.o"
+          file "$work/sample.o" | grep -qi 'Mach-O.*arm64' || {
+            echo "::error::libggml-cpu.a member $obj is not Mach-O arm64"
+            exit 1
+          }
+      - name: Upload arm64 archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-osx-arm64
+          path: |
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-arm64.tar.gz
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-arm64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - name: Reuse arm64 libs as universal part
+        if: needs.prepare.outputs.universal == 'true'
+        shell: bash
+        run: |
+          tar -czf "${{ env.LLAMA_PKG }}/dist/llama-universal-part-arm64.tar.gz"             -C "${{ env.LLAMA_PKG }}/build/osx-arm64/stage" lib
+      - name: Upload arm64 part
+        if: needs.prepare.outputs.universal == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-universal-part-arm64
+          path: ${{ env.LLAMA_PKG }}/dist/llama-universal-part-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  osx-universal:
+    name: build osx-universal (x86_64 + lipo)
+    needs: [prepare, osx-arm64]
+    if: needs.prepare.outputs.universal == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download arm64 part
+        uses: actions/download-artifact@v4
+        with:
+          name: llama-universal-part-arm64
+          path: ${{ env.LLAMA_PKG }}/dist
+      - name: Build x86_64 static archives
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --part x86_64
+      - name: Merge and package universal archive
+        shell: bash
+        run: bash "${{ env.LLAMA_PKG }}/build.sh" --target osx-universal --merge
+      - name: Verify universal archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name 'llama-v*-darwin-amd64.tar.gz' -print -quit)"
+          [ -n "$archive" ] || { echo "::error::no universal archive built"; exit 1; }
+          expected_sha="$(cut -d' ' -f1 "${archive}.sha256")"
+          actual_sha="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+          [ "$expected_sha" = "$actual_sha" ] || { echo "::error::checksum mismatch"; exit 1; }
+          count="$(tar tzf "$archive" | grep -c '^lib/.*\.a$' || true)"
+          [ "$count" -eq 14 ] || { echo "::error::expected 14 .a files, got $count"; exit 1; }
+          tar tzf "$archive" | grep -qx 'lib/libggml-metal.a'
+          work="$(mktemp -d)"; tar xzf "$archive" -C "$work"
+          archs="$(lipo -archs "$work/lib/libggml-cpu.a")"
+          echo "libggml-cpu.a archs: $archs"
+          echo "$archs" | grep -qw 'arm64' && echo "$archs" | grep -qw 'x86_64' || {
+            echo "::error::not universal"; exit 1;
+          }
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llama-osx-universal
+          path: |
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-amd64.tar.gz
+            ${{ env.LLAMA_PKG }}/dist/llama-v*-darwin-amd64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: release
-    needs: [prepare, build]
-    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) }}
+    needs: [prepare, build, osx-universal]
+    if: ${{ always() && github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs['osx-universal'].result == 'success' || needs['osx-universal'].result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -192,6 +311,18 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Remove intermediate part artifacts
+        run: |
+          mkdir -p parts
+          mv dist/llama-universal-part-*.tar.gz parts/ 2>/dev/null || true
+
+      - name: Keep only requested macOS artifacts
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.targets == 'osx-universal' }}
+        run: |
+          # osx-arm64 is rebuilt as the arm64 half of universal; do not
+          # overwrite the already published darwin-arm64 asset in this run.
+          mv dist/llama-v*-darwin-arm64.tar.gz* parts/ 2>/dev/null || true
 
       - name: Fetch the published release state
         id: existing
@@ -222,6 +353,7 @@ jobs:
               linux-amd64)      echo "Linux / x86_64 (CPU)" ;;
               linux-amd64-cuda) echo "Linux / x86_64 (CUDA)" ;;
               osx-arm64)        echo "macOS / arm64 (Metal)" ;;
+              darwin-amd64)     echo "macOS / universal (arm64 + x86_64, Metal)" ;;
               *)                echo "$1" ;;
             esac
           }
