@@ -101,6 +101,16 @@ git -C "$src/llama.cpp" checkout --detach "$LLAMA_CPP_COMMIT"
     if [ "$build_type" = "cublas" ]; then
         export CUDA_ARCHITECTURES="86"
     fi
+    if [ "$build_type" = "metal" ]; then
+        # The pinned llama.cpp builds Metal as a separate libggml-metal.a,
+        # while llama-go's Makefile still copies the old-layout object
+        # build/CMakeFiles/ggml.dir/ggml-metal.m.o into libbinding.a.
+        # Supply an empty object for that copy step; the real Metal symbols
+        # come from libggml-metal.a via cgo darwin LDFLAGS.
+        mkdir -p build/CMakeFiles/ggml.dir
+        printf '' > build/empty_metal_placeholder.c
+        cc -c build/empty_metal_placeholder.c -o build/CMakeFiles/ggml.dir/ggml-metal.m.o
+    fi
     make libbinding.a
 )
 
