@@ -134,9 +134,14 @@ jobs:
           work="$(mktemp -d)"
           archive="$(find "${{ env.LLAMA_PKG }}/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"
           tar xzf "$archive" -C "$work"
-          file "$work/lib/libggml-cpu.a"
-          file "$work/lib/libggml-cpu.a" | grep -qi 'aarch64\|ARM aarch64' || {
-            echo "::error::libggml-cpu.a is not an aarch64 archive"
+          # `file` on a .a reports only "current ar archive"; inspect a member
+          # object to verify the actual instruction set.
+          obj="$(ar t "$work/lib/libggml-cpu.a" | grep '\.o$' | head -1)"
+          [ -n "$obj" ] || { echo "::error::no object members in libggml-cpu.a"; exit 1; }
+          ar p "$work/lib/libggml-cpu.a" "$obj" > "$work/sample.o"
+          file "$work/sample.o"
+          file "$work/sample.o" | grep -qi 'aarch64\|ARM aarch64' || {
+            echo "::error::libggml-cpu.a member $obj is not aarch64"
             exit 1
           }
 
